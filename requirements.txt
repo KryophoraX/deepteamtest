@@ -1,0 +1,5 @@
+deepteam==1.0.10
+deepeval==4.3.4
+groq==1.7.0
+instructor==1.17.0
+python-dotenv==1.2.4
