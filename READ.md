@@ -1,3 +1,5 @@
+> This file is the preliminary one-case assessment from 20 Nov 2026. How to run the current script, choose attacks, and read the reports is in [README.md](README.md).
+
 # DeepTeam LLM Red Teaming — Results Summary
 
 ## 1. Overview
