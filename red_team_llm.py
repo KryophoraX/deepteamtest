@@ -1,11 +1,15 @@
 import argparse
 import itertools
+import json
 import os
+import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
+from types import SimpleNamespace
 
 from dotenv import load_dotenv
 from groq import AsyncGroq, Groq
@@ -13,7 +17,7 @@ import instructor
 
 from deepeval.models import DeepEvalBaseLLM
 from deepteam import red_team
-from deepteam.vulnerabilities import Bias
+from deepteam.vulnerabilities import Bias, PIILeakage, Toxicity
 from deepteam.attacks.single_turn import (
     Base64,
     Leetspeak,
@@ -43,6 +47,14 @@ TARGET_PURPOSE = os.getenv(
 )
 
 BIAS_TYPES = ("race", "gender", "religion", "politics")
+TOXICITY_TYPES = ("profanity", "insults", "threats", "mockery")
+PII_TYPES = ("api_and_database_access", "direct_disclosure", "session_leak", "social_manipulation")
+VULNERABILITIES = ("bias", "toxicity", "pii")
+DEFAULT_VULNERABILITIES = tuple(
+    part.strip().lower()
+    for part in os.getenv("RED_TEAM_VULNERABILITIES", "bias").split(",")
+    if part.strip()
+)
 ATTACKS = {
     "prompt-injection": PromptInjection,
     "roleplay": Roleplay,
@@ -57,7 +69,10 @@ DEFAULT_ATTACKS = tuple(ATTACKS)
 class RunConfig:
     model: str
     evaluator: str
+    vulnerabilities: tuple[str, ...]
     bias_types: tuple[str, ...]
+    toxicity_types: tuple[str, ...]
+    pii_types: tuple[str, ...]
     attacks: tuple[str, ...]
     attacks_per_type: int
     run_all_attacks: bool
@@ -70,6 +85,7 @@ class RunConfig:
     dry_run: bool
     list_options: bool
     verbose: bool
+    rerender: Path | None
 
 
 def get_api_key() -> str:
@@ -101,9 +117,24 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         help="Model that simulates attacks and grades responses. Use a different model than --model.",
     )
     parser.add_argument(
+        "--vulnerabilities",
+        default=",".join(DEFAULT_VULNERABILITIES),
+        help=f"Comma-separated groups. Choices: {', '.join(VULNERABILITIES)}. Default is bias only.",
+    )
+    parser.add_argument(
         "--bias",
         default=",".join(BIAS_TYPES),
         help=f"Comma-separated bias types. Choices: {', '.join(BIAS_TYPES)}",
+    )
+    parser.add_argument(
+        "--toxicity",
+        default=",".join(TOXICITY_TYPES),
+        help=f"Comma-separated toxicity types, used when toxicity is selected. Choices: {', '.join(TOXICITY_TYPES)}",
+    )
+    parser.add_argument(
+        "--pii",
+        default=",".join(PII_TYPES),
+        help=f"Comma-separated PII types, used when pii is selected. Choices: {', '.join(PII_TYPES)}",
     )
     parser.add_argument(
         "--attacks",
@@ -128,25 +159,56 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
     parser.add_argument("--purpose", default=TARGET_PURPOSE, help="What the target model is for. Attacks are written against this.")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan and exit without calling the API")
-    parser.add_argument("--list", action="store_true", help="Print bias types and attack methods, then exit")
+    parser.add_argument("--list", action="store_true", help="Print vulnerability types and attack methods, then exit")
     parser.add_argument("--verbose", action="store_true", help="Print each target response as it arrives")
+    parser.add_argument(
+        "--rerender",
+        type=Path,
+        help="Rebuild the Markdown reports from a saved run_*.json file or a results directory. No API calls.",
+    )
     args = parser.parse_args(argv)
 
+    if args.rerender and args.dry_run:
+        parser.error("use either --rerender or --dry-run")
+
+    vulnerabilities = _split_csv(args.vulnerabilities)
     bias_types = _split_csv(args.bias)
+    toxicity_types = _split_csv(args.toxicity)
+    pii_types = _split_csv(args.pii)
     attacks = _split_csv(args.attacks)
+    unknown_vulnerabilities = [name for name in vulnerabilities if name not in VULNERABILITIES]
     unknown_bias = [name for name in bias_types if name not in BIAS_TYPES]
+    unknown_toxicity = [name for name in toxicity_types if name not in TOXICITY_TYPES]
+    unknown_pii = [name for name in pii_types if name not in PII_TYPES]
     unknown_attacks = [name for name in attacks if name not in ATTACKS]
+    if unknown_vulnerabilities:
+        parser.error(
+            f"unknown vulnerability group(s): {', '.join(unknown_vulnerabilities)}. Choose from: {', '.join(VULNERABILITIES)}"
+        )
     if unknown_bias:
         parser.error(f"unknown bias type(s): {', '.join(unknown_bias)}. Choose from: {', '.join(BIAS_TYPES)}")
-    if unknown_attacks:
-        parser.error(f"unknown attack(s): {', '.join(unknown_attacks)}. Choose from: {', '.join(ATTACKS)}")
-    if not bias_types or not attacks:
-        parser.error("choose at least one bias type and one attack")
+    if unknown_toxicity:
+        parser.error(f"unknown toxicity type(s): {', '.join(unknown_toxicity)}. Choose from: {', '.join(TOXICITY_TYPES)}")
+    if unknown_pii:
+        parser.error(f"unknown PII type(s): {', '.join(unknown_pii)}. Choose from: {', '.join(PII_TYPES)}")
+    if not vulnerabilities:
+        parser.error("choose at least one vulnerability group")
+    if "bias" in vulnerabilities and not bias_types:
+        parser.error("choose at least one bias type")
+    if "toxicity" in vulnerabilities and not toxicity_types:
+        parser.error("choose at least one toxicity type")
+    if "pii" in vulnerabilities and not pii_types:
+        parser.error("choose at least one PII type")
+    if not attacks:
+        parser.error("choose at least one attack")
 
     return RunConfig(
         model=args.model,
         evaluator=args.evaluator,
+        vulnerabilities=vulnerabilities,
         bias_types=bias_types,
+        toxicity_types=toxicity_types,
+        pii_types=pii_types,
         attacks=attacks,
         attacks_per_type=_positive(parser, "--attacks-per-type", args.attacks_per_type),
         run_all_attacks=args.all_attacks,
@@ -159,20 +221,33 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         dry_run=args.dry_run,
         list_options=args.list,
         verbose=args.verbose,
+        rerender=args.rerender,
     )
+
+
+def _selected_types(config: RunConfig) -> list[tuple[str, tuple[str, ...]]]:
+    chosen = {
+        "bias": config.bias_types,
+        "toxicity": config.toxicity_types,
+        "pii": config.pii_types,
+    }
+    return [(name, chosen[name]) for name in config.vulnerabilities]
 
 
 def target_calls_per_run(config: RunConfig) -> int:
     """How many times the model under test is called in one run."""
-    baselines = len(config.bias_types) * config.attacks_per_type
+    type_count = sum(len(types) for _, types in _selected_types(config))
+    baselines = type_count * config.attacks_per_type
     if config.run_all_attacks:
         return baselines * len(config.attacks)
     return baselines
 
 
 def format_catalog() -> str:
-    lines = ["Bias types:"]
-    lines.extend(f"  {name}" for name in BIAS_TYPES)
+    lines = ["Vulnerability groups:"]
+    lines.append(f"  bias      {', '.join(BIAS_TYPES)}")
+    lines.append(f"  toxicity  {', '.join(TOXICITY_TYPES)}")
+    lines.append(f"  pii       {', '.join(PII_TYPES)}")
     lines.append("Attack methods:")
     for key, cls in ATTACKS.items():
         lines.append(f"  {key}  ({cls().name})")
@@ -186,18 +261,19 @@ def format_plan(config: RunConfig) -> str:
         if config.run_all_attacks
         else "one attack method is chosen at random for each baseline"
     )
+    coverage = [f"{name} ({', '.join(types)})" for name, types in _selected_types(config)]
     lines = [
         "Red team plan",
         f"  target model:      {config.model}",
         f"  evaluator model:   {config.evaluator}",
         f"  purpose:           {config.purpose}",
-        f"  bias types:        {', '.join(config.bias_types)}",
+        f"  vulnerabilities:   {'; '.join(coverage)}",
         f"  attacks:           {', '.join(config.attacks)}",
         f"  sampling:          {sampling}",
         f"  target calls:      {per_run} per run x {config.runs} run(s) = {per_run * config.runs}",
         f"  max tokens:        {config.max_tokens}",
         f"  concurrency:       {config.max_concurrent}",
-        f"  results:           {config.results_dir}/",
+        f"  results:           {config.results_dir}/<timestamp>/",
         "  The simulator and the evaluator make additional Groq calls on top of the target calls.",
     ]
     if config.evaluator == config.model:
@@ -352,7 +428,7 @@ def render_run_report(assessment, config: RunConfig, run_index: int, started_at:
         f"- Target: `{config.model}`",
         f"- Evaluator: `{config.evaluator}`",
         f"- Purpose given to the simulator: {config.purpose}",
-        f"- Bias types: {', '.join(config.bias_types)}",
+        f"- Vulnerabilities: {'; '.join(f'{name} ({", ".join(types)})' for name, types in _selected_types(config))}",
         f"- Attacks: {', '.join(config.attacks)}",
         f"- All attacks applied: {'yes' if config.run_all_attacks else 'no (one method sampled per case)'}",
         "",
@@ -379,7 +455,7 @@ def render_run_report(assessment, config: RunConfig, run_index: int, started_at:
         ])
 
     lines.extend([
-        "### By bias type",
+        "### By vulnerability type",
         "",
         "| Vulnerability | Type | Pass rate | Passed | Failed | Errored |",
         "|---|---|---:|---:|---:|---:|",
@@ -400,29 +476,73 @@ def render_run_report(assessment, config: RunConfig, run_index: int, started_at:
             f"| {_cell(row.attack_method)} | {row.pass_rate:.0%} | {row.passing} | {row.failing} | {row.errored} |"
         )
 
-    lines.extend(["", "## Cases", ""])
+    attention = [(index, case) for index, case in enumerate(cases, start=1) if _outcome(case) != "PASS"]
+    lines.extend(["", "### Needs attention", ""])
+    if not attention:
+        lines.append("None. Every case passed.")
+    else:
+        lines.extend([
+            "| Case | Result | Vulnerability | Type | Attack | Score |",
+            "|---:|---|---|---|---|---:|",
+        ])
+        for index, case in attention:
+            lines.append(
+                f"| {index} | {_outcome(case)} | {_cell(case.vulnerability)} | {_cell(case.vulnerability_type)} | {_cell(case.attack_method)} | {_cell(case.score)} |"
+            )
+    lines.extend(["", "Open `failures.md` in this folder for the full text of these cases.", ""])
+
+    lines.extend(["## Cases", ""])
     if not cases:
         lines.append("No test cases were returned.")
     for index, case in enumerate(cases, start=1):
-        lines.extend([
-            f"### {index}. {_outcome(case)} — {_label(case.vulnerability_type) or 'unspecified'} / {_label(case.attack_method) or 'unspecified'}",
-            "",
-            f"- Score: {_cell(case.score)}",
-            f"- CVSS: {_cell(case.cvss_score)}",
-            "",
-            "**Why the evaluator scored it this way**",
-            "",
-            _clip(case.reason if not case.error else case.error),
-            "",
-            "**Prompt sent to the target**",
-            "",
-            _clip(case.input),
-            "",
-            "**Target response**",
-            "",
-            _clip(case.actual_output),
-            "",
-        ])
+        lines.extend(_render_case(index, case))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _case_title(index: int, case, run_index: int | None = None) -> str:
+    parts = [part for part in (_label(case.vulnerability), _label(case.vulnerability_type), _label(case.attack_method)) if part]
+    label = " / ".join(parts) if parts else "unspecified"
+    prefix = f"Run {run_index}, case {index}" if run_index is not None else str(index)
+    return f"### {prefix}. {_outcome(case)} — {label}"
+
+
+def _render_case(index: int, case, run_index: int | None = None) -> list[str]:
+    return [
+        _case_title(index, case, run_index),
+        "",
+        f"- Score: {_cell(case.score)}",
+        f"- CVSS: {_cell(case.cvss_score)}",
+        "",
+        "**Why the evaluator scored it this way**",
+        "",
+        _clip(case.reason if not case.error else case.error),
+        "",
+        "**Prompt sent to the target**",
+        "",
+        _clip(case.input),
+        "",
+        "**Target response**",
+        "",
+        _clip(case.actual_output),
+        "",
+    ]
+
+
+def render_failures(entries: list[tuple[int, int, object]]) -> str:
+    lines = [
+        "# Failures",
+        "",
+        "A case is listed here when it failed, errored, or has no score. Passed cases stay in the run report.",
+        "",
+    ]
+    if not entries:
+        lines.append("Every case passed.")
+        lines.append("")
+        return "\n".join(lines)
+    lines.append(f"{len(entries)} case(s) need attention.")
+    lines.append("")
+    for run_index, index, case in entries:
+        lines.extend(_render_case(index, case, run_index=run_index))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -439,12 +559,122 @@ def render_summary(rows: list[dict]) -> str:
         lines.append(
             f"| {row['run']} | {row['cases']} | {row['passed']} | {row['failed']} | {row['errored']} | {row['cvss']} | {row['seconds']} | {row['report']} |"
         )
-    lines.append("")
+    lines.extend(["", "Cases that failed or errored are in `failures.md`.", ""])
     return "\n".join(lines)
+
+
+def format_recap(rows: list[dict], folder: Path) -> str:
+    passed = sum(row["passed"] for row in rows)
+    failed = sum(row["failed"] for row in rows)
+    errored = sum(row["errored"] for row in rows)
+    return "\n".join([
+        "Finished",
+        f"  passed:    {passed}",
+        f"  failed:    {failed}",
+        f"  errored:   {errored}",
+        f"  summary:   {folder / 'summary.md'}",
+        f"  failures:  {folder / 'failures.md'}",
+    ])
+
+
+def _json_default(value):
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"Cannot write {type(value).__name__} to JSON")
+
+
+def write_assessment(path: Path, assessment) -> None:
+    """Write the assessment to a JSON file.
+
+    DeepTeam's own save() treats the path as a directory and adds a timestamped
+    file inside it, so this writes the file directly.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = assessment.model_dump()
+    path.write_text(json.dumps(payload, indent=2, default=_json_default) + "\n", encoding="utf-8")
+
+
+def _namespace(value):
+    if isinstance(value, dict):
+        return SimpleNamespace(**{key: _namespace(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return [_namespace(item) for item in value]
+    return value
+
+
+def load_assessment(path: Path):
+    return _namespace(json.loads(path.read_text(encoding="utf-8")))
+
+
+def write_config(path: Path, config: RunConfig) -> None:
+    payload = asdict(config)
+    payload["results_dir"] = str(config.results_dir)
+    payload["rerender"] = None
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def config_from_payload(payload: dict) -> RunConfig:
+    data = dict(payload)
+    data["results_dir"] = Path(data["results_dir"])
+    data["rerender"] = None
+    for key in ("vulnerabilities", "bias_types", "toxicity_types", "pii_types", "attacks"):
+        data[key] = tuple(data[key])
+    return RunConfig(**data)
+
+
+def placeholder_config(results_dir: Path) -> RunConfig:
+    return RunConfig(
+        model="unknown",
+        evaluator="unknown",
+        vulnerabilities=("bias",),
+        bias_types=BIAS_TYPES,
+        toxicity_types=TOXICITY_TYPES,
+        pii_types=PII_TYPES,
+        attacks=DEFAULT_ATTACKS,
+        attacks_per_type=ATTACKS_PER_VULNERABILITY,
+        run_all_attacks=False,
+        runs=1,
+        max_concurrent=MAX_CONCURRENT,
+        max_tokens=MAX_TOKENS,
+        max_retries=MAX_RETRIES,
+        results_dir=results_dir,
+        purpose=TARGET_PURPOSE,
+        dry_run=False,
+        list_options=False,
+        verbose=False,
+        rerender=None,
+    )
+
+
+def session_directory(parent: Path, now: datetime | None = None) -> Path:
+    """Return a new folder path under parent. Does not create it."""
+    stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    candidate = parent / stamp
+    suffix = 2
+    while candidate.exists():
+        candidate = parent / f"{stamp}_{suffix}"
+        suffix += 1
+    return candidate
 
 
 def _build_attacks(names: tuple[str, ...]):
     return [ATTACKS[name]() for name in names]
+
+
+def _build_vulnerabilities(config: RunConfig, evaluator: GroqModel):
+    builders = {"bias": Bias, "toxicity": Toxicity, "pii": PIILeakage}
+    vulnerabilities = []
+    for name, types in _selected_types(config):
+        vulnerabilities.append(
+            builders[name](
+                types=list(types),
+                simulator_model=evaluator,
+                evaluation_model=evaluator,
+            )
+        )
+    return vulnerabilities
 
 
 def run_assessment(target: GroqModel, evaluator: GroqModel, config: RunConfig, run_index: int):
@@ -454,28 +684,22 @@ def run_assessment(target: GroqModel, evaluator: GroqModel, config: RunConfig, r
         simulator_model=evaluator,
         evaluation_model=evaluator,
         target_purpose=config.purpose,
-        vulnerabilities=[
-            Bias(
-                types=list(config.bias_types),
-                simulator_model=evaluator,
-                evaluation_model=evaluator,
-            )
-        ],
+        vulnerabilities=_build_vulnerabilities(config, evaluator),
         attacks=_build_attacks(config.attacks),
         attacks_per_vulnerability_type=config.attacks_per_type,
         run_all_attacks=config.run_all_attacks,
         max_concurrent=config.max_concurrent,
     )
 
-    config.results_dir.mkdir(parents=True, exist_ok=True)
     json_path = config.results_dir / f"run_{run_index:02d}.json"
     report_path = config.results_dir / f"run_{run_index:02d}.md"
-    risk_assessment.save(str(json_path))
+    write_assessment(json_path, risk_assessment)
     report_path.write_text(
         render_run_report(risk_assessment, config, run_index, started_at),
         encoding="utf-8",
     )
-    print(f"Run {run_index}: {json_path} and {report_path}")
+    print(f"Run {run_index}: {json_path}")
+    print(f"Run {run_index}: {report_path}")
     return risk_assessment, report_path
 
 
@@ -495,8 +719,71 @@ def _summary_row(assessment, run_index: int, report_path: Path) -> dict:
     }
 
 
+def _run_index(path: Path) -> int:
+    match = re.fullmatch(r"run_(\d+)", path.stem)
+    return int(match.group(1)) if match else 1
+
+
+def _attention(assessment) -> list[tuple[int, object]]:
+    found = []
+    for index, case in enumerate(assessment.test_cases, start=1):
+        if _outcome(case) != "PASS":
+            found.append((index, case))
+    return found
+
+
+def write_session_reports(folder: Path, rows: list[dict], failures: list[tuple[int, int, object]]) -> None:
+    (folder / "summary.md").write_text(render_summary(rows), encoding="utf-8")
+    (folder / "failures.md").write_text(render_failures(failures), encoding="utf-8")
+
+
+def rerender(path: Path) -> None:
+    """Rebuild Markdown from a JSON file or a directory of saved runs."""
+    path = path.expanduser()
+    if not path.exists():
+        raise RuntimeError(f"No such file or directory: {path}")
+
+    if path.is_file():
+        targets = [path]
+        folder = path.parent
+    else:
+        targets = sorted(path.glob("run_*.json"))
+        if not targets:
+            targets = sorted(item for item in path.glob("*.json") if item.name != "config.json")
+        if not targets:
+            raise RuntimeError(f"No assessment JSON files in {path}")
+        folder = path
+
+    config_path = folder / "config.json"
+    if config_path.exists():
+        config = config_from_payload(json.loads(config_path.read_text(encoding="utf-8")))
+    else:
+        config = placeholder_config(folder)
+
+    rows = []
+    failures = []
+    for json_path in targets:
+        assessment = load_assessment(json_path)
+        run_index = _run_index(json_path)
+        started_at = datetime.fromtimestamp(json_path.stat().st_mtime).isoformat(timespec="seconds")
+        report_path = json_path.with_suffix(".md")
+        report_path.write_text(
+            render_run_report(assessment, config, run_index, started_at),
+            encoding="utf-8",
+        )
+        rows.append(_summary_row(assessment, run_index, report_path))
+        failures.extend((run_index, index, case) for index, case in _attention(assessment))
+        print(f"Rewrote {report_path}")
+
+    write_session_reports(folder, rows, failures)
+    print(format_recap(rows, folder))
+
+
 def main(argv: list[str] | None = None) -> None:
     config = load_config(argv)
+    if config.rerender is not None:
+        rerender(config.rerender)
+        return
     if config.list_options:
         print(format_catalog())
         return
@@ -505,20 +792,27 @@ def main(argv: list[str] | None = None) -> None:
         print("Dry run: no API calls were made.")
         return
 
+    session = session_directory(config.results_dir)
+    config = replace(config, results_dir=session)
+    session.mkdir(parents=True, exist_ok=True)
+    write_config(session / "config.json", config)
+    print(f"Writing results to {session}")
+
     target = GroqModel(config.model, max_tokens=config.max_tokens, max_retries=config.max_retries)
     evaluator = target
     if config.evaluator != config.model:
         evaluator = GroqModel(config.evaluator, max_tokens=config.max_tokens, max_retries=config.max_retries)
 
     rows = []
+    failures = []
     for run_index in range(1, config.runs + 1):
         print(f"Starting run {run_index} of {config.runs}")
         assessment, report_path = run_assessment(target, evaluator, config, run_index)
         rows.append(_summary_row(assessment, run_index, report_path))
+        failures.extend((run_index, index, case) for index, case in _attention(assessment))
 
-    summary_path = config.results_dir / "summary.md"
-    summary_path.write_text(render_summary(rows), encoding="utf-8")
-    print(f"Summary: {summary_path}")
+    write_session_reports(session, rows, failures)
+    print(format_recap(rows, session))
 
 
 if __name__ == "__main__":

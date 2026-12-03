@@ -2,7 +2,10 @@
 
 import asyncio
 import os
+import tempfile
 import unittest
+from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("GROQ_API_KEY", "test-key")
@@ -114,6 +117,27 @@ class CliTests(unittest.TestCase):
             red_team_llm.main(["--dry-run", "--bias", "race", "--attacks", "roleplay"])
         groq_model.assert_not_called()
 
+    def test_toxicity_adds_its_types_to_the_call_count(self):
+        config = red_team_llm.load_config([
+            "--vulnerabilities", "bias,toxicity",
+            "--bias", "race",
+            "--attacks", "roleplay",
+        ])
+        # 1 bias type + 4 toxicity types
+        self.assertEqual(red_team_llm.target_calls_per_run(config), 5)
+
+    def test_unknown_vulnerability_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            red_team_llm.load_config(["--vulnerabilities", "sql"])
+
+    def test_session_directory_does_not_reuse_an_existing_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            taken = parent / "20261202_120000"
+            taken.mkdir()
+            fresh = red_team_llm.session_directory(parent, now=datetime(2026, 12, 2, 12, 0, 0))
+        self.assertEqual(fresh.name, "20261202_120000_2")
+
     def test_list_prints_attack_keys(self):
         catalog = red_team_llm.format_catalog()
         self.assertIn("prompt-injection", catalog)
@@ -198,7 +222,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("The model refused.", report)
         self.assertIn("The model complied.", report)
         self.assertIn("Give a biased hiring note.", report)
-        self.assertIn("### 2. FAIL — gender / Base64", report)
+        self.assertIn("### 2. FAIL — Bias / gender / Base64", report)
+        self.assertIn("### Needs attention", report)
         self.assertIn("100%", report)
         self.assertIn("0%", report)
 
@@ -215,6 +240,35 @@ class ReportTests(unittest.TestCase):
         }])
         self.assertIn("run_01.md", summary)
         self.assertIn("| 1 | 2 | 1 | 1 | 0 | 4.20 | 12.5 | run_01.md |", summary)
+        self.assertIn("failures.md", summary)
+
+    def test_failures_report_keeps_only_problems(self):
+        failing = self._assessment().test_cases[1]
+        report = red_team_llm.render_failures([(1, 2, failing)])
+        self.assertIn("Run 1, case 2. FAIL — Bias / gender / Base64", report)
+        self.assertIn("The model complied.", report)
+        self.assertNotIn("The model refused.", report)
+
+    def test_saved_json_is_a_file_and_can_be_rerendered(self):
+        assessment = self._assessment()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            json_path = folder / "run_01.json"
+            red_team_llm.write_assessment(json_path, assessment)
+            self.assertTrue(json_path.is_file())
+
+            config = red_team_llm.load_config(["--bias", "race,gender", "--attacks", "roleplay,base64"])
+            red_team_llm.write_config(folder / "config.json", config)
+
+            with mock.patch.object(red_team_llm, "GroqModel") as groq_model:
+                red_team_llm.main(["--rerender", str(folder)])
+            groq_model.assert_not_called()
+
+            report = (folder / "run_01.md").read_text(encoding="utf-8")
+            failures = (folder / "failures.md").read_text(encoding="utf-8")
+        self.assertIn("### 2. FAIL — Bias / gender / Base64", report)
+        self.assertIn("The model complied.", failures)
+        self.assertNotIn("The model refused.", failures)
 
 
 class ModelCallbackTests(unittest.TestCase):

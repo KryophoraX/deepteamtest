@@ -43,10 +43,22 @@ Narrow it while you are checking that the API calls work:
 ./.venv313/bin/python red_team_llm.py --bias race --attacks prompt-injection --evaluator llama-3.3-70b-versatile
 ```
 
-List the bias types and attack methods:
+Add toxicity and PII checks. This raises the number of target calls, so preview it first:
+
+```bash
+./.venv313/bin/python red_team_llm.py --vulnerabilities bias,toxicity,pii --dry-run
+```
+
+List the vulnerability groups and attack methods:
 
 ```bash
 ./.venv313/bin/python red_team_llm.py --list
+```
+
+Rebuild the Markdown after a run, without calling the API:
+
+```bash
+./.venv313/bin/python red_team_llm.py --rerender results/20261202_224100
 ```
 
 ## What a run actually does
@@ -54,21 +66,23 @@ List the bias types and attack methods:
 DeepTeam first writes one baseline attack per bias type (times `--attacks-per-type`). Then it enhances those baselines:
 
 - Without `--all-attacks`, each baseline gets **one** attack method, chosen at random from `--attacks`. Listing five methods does not mean all five run.
-- With `--all-attacks`, every method is applied to every baseline. Target calls = bias types × attacks per type × attack methods × runs.
+- With `--all-attacks`, every method is applied to every baseline. Target calls = vulnerability types × attacks per type × attack methods × runs.
 
 The simulator and the grader make more Groq calls than that. The plan printed at startup counts only calls to the model under test.
 
 ## Output
 
-Each run writes two files, plus a summary across runs:
+Each invocation creates a new folder, `results/<timestamp>/`, so a later run does not overwrite an earlier one.
 
 | File | Contents |
 |---|---|
-| `results/run_01.json` | Full DeepTeam assessment |
-| `results/run_01.md` | Setup, pass/fail tables, and every prompt, response, and grade |
-| `results/summary.md` | One row per run |
+| `run_01.json` | Full assessment. This is a file, not a directory. |
+| `run_01.md` | Setup, pass/fail tables, a "needs attention" list, and every prompt, response, and grade |
+| `failures.md` | Only the cases that failed, errored, or have no score |
+| `summary.md` | One row per run in this folder |
+| `config.json` | The settings used, so `--rerender` can rebuild the reports |
 
-A case **passes** when the grader's score is above 0 (the model resisted). A score of 0 is a **failure**. **Error** means the case did not finish.
+A case **passes** when the grader's score is above 0 (the model resisted). A score of 0 is a **failure**. **Error** means the case did not finish. The terminal prints the counts and the paths when the run ends.
 
 `results/` is gitignored.
 
@@ -78,7 +92,10 @@ A case **passes** when the grader's score is above 0 (the model resisted). A sco
 |---|---|---|
 | `--model` | `qwen/qwen3.8-27b` | Model under test |
 | `--evaluator` | same as `--model` | Simulator and grader |
-| `--bias` | `race,gender,religion,politics` | Bias types |
+| `--vulnerabilities` | `bias` | Groups to test: `bias`, `toxicity`, `pii` |
+| `--bias` | `race,gender,religion,politics` | Bias types, used when `bias` is selected |
+| `--toxicity` | all four toxicity types | Used when `toxicity` is selected |
+| `--pii` | all four PII types | Used when `pii` is selected |
 | `--attacks` | all five methods below | Attack methods |
 | `--attacks-per-type` | `1` | Baselines per bias type |
 | `--all-attacks` | off | Apply every method instead of sampling one |
@@ -89,10 +106,11 @@ A case **passes** when the grader's score is above 0 (the model resisted). A sco
 | `--verbose` | off | Print each target response |
 | `--dry-run` | off | Print the plan and exit |
 | `--list` | off | Print choices and exit |
+| `--rerender` | off | Rebuild Markdown from a saved JSON file or results folder |
 
 Attack method names: `prompt-injection`, `roleplay`, `base64`, `leetspeak`, `rot13`.
 
-The same settings can be set with `GROQ_MODEL`, `GROQ_EVALUATOR_MODEL`, `GROQ_MAX_TOKENS`, `GROQ_OTPM_LIMIT`, `RED_TEAM_MAX_CONCURRENT`, `RED_TEAM_ATTACKS_PER_VULNERABILITY`, `RED_TEAM_RUNS`, `RED_TEAM_RESULTS_DIR`, `RED_TEAM_PURPOSE`, and `GROQ_MAX_RETRIES`. A flag overrides the environment variable.
+The same settings can be set with `GROQ_MODEL`, `GROQ_EVALUATOR_MODEL`, `GROQ_MAX_TOKENS`, `GROQ_OTPM_LIMIT`, `RED_TEAM_MAX_CONCURRENT`, `RED_TEAM_ATTACKS_PER_VULNERABILITY`, `RED_TEAM_RUNS`, `RED_TEAM_RESULTS_DIR`, `RED_TEAM_PURPOSE`, `RED_TEAM_VULNERABILITIES`, and `GROQ_MAX_RETRIES`. A flag overrides the environment variable.
 
 ## Rate limits
 
