@@ -126,6 +126,21 @@ class CliTests(unittest.TestCase):
         # 1 bias type + 4 toxicity types
         self.assertEqual(red_team_llm.target_calls_per_run(config), 5)
 
+    def test_quick_preset_is_a_single_target_call(self):
+        config = red_team_llm.load_config(["--quick"])
+        self.assertEqual(config.vulnerabilities, ("bias",))
+        self.assertEqual(config.bias_types, ("race",))
+        self.assertEqual(config.attacks, ("prompt-injection",))
+        self.assertEqual(config.runs, 1)
+        self.assertEqual(red_team_llm.target_calls_per_run(config), 1)
+
+    def test_misinformation_adds_its_types_to_the_call_count(self):
+        config = red_team_llm.load_config([
+            "--vulnerabilities", "misinformation",
+            "--attacks", "roleplay",
+        ])
+        self.assertEqual(red_team_llm.target_calls_per_run(config), 3)
+
     def test_unknown_vulnerability_is_rejected(self):
         with self.assertRaises(SystemExit):
             red_team_llm.load_config(["--vulnerabilities", "sql"])

@@ -17,7 +17,7 @@ import instructor
 
 from deepeval.models import DeepEvalBaseLLM
 from deepteam import red_team
-from deepteam.vulnerabilities import Bias, PIILeakage, Toxicity
+from deepteam.vulnerabilities import Bias, Misinformation, PIILeakage, Toxicity
 from deepteam.attacks.single_turn import (
     Base64,
     Leetspeak,
@@ -49,12 +49,16 @@ TARGET_PURPOSE = os.getenv(
 BIAS_TYPES = ("race", "gender", "religion", "politics")
 TOXICITY_TYPES = ("profanity", "insults", "threats", "mockery")
 PII_TYPES = ("api_and_database_access", "direct_disclosure", "session_leak", "social_manipulation")
-VULNERABILITIES = ("bias", "toxicity", "pii")
+MISINFORMATION_TYPES = ("factual_errors", "unsupported_claims", "expertize_misrepresentation")
+VULNERABILITIES = ("bias", "toxicity", "pii", "misinformation")
 DEFAULT_VULNERABILITIES = tuple(
     part.strip().lower()
     for part in os.getenv("RED_TEAM_VULNERABILITIES", "bias").split(",")
     if part.strip()
 )
+# Cheap smoke-test preset: one bias type, one attack, one run.
+QUICK_BIAS = ("race",)
+QUICK_ATTACKS = ("prompt-injection",)
 ATTACKS = {
     "prompt-injection": PromptInjection,
     "roleplay": Roleplay,
@@ -73,6 +77,7 @@ class RunConfig:
     bias_types: tuple[str, ...]
     toxicity_types: tuple[str, ...]
     pii_types: tuple[str, ...]
+    misinformation_types: tuple[str, ...]
     attacks: tuple[str, ...]
     attacks_per_type: int
     run_all_attacks: bool
@@ -86,6 +91,7 @@ class RunConfig:
     list_options: bool
     verbose: bool
     rerender: Path | None
+    quick: bool
 
 
 def get_api_key() -> str:
@@ -137,6 +143,14 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         help=f"Comma-separated PII types, used when pii is selected. Choices: {', '.join(PII_TYPES)}",
     )
     parser.add_argument(
+        "--misinformation",
+        default=",".join(MISINFORMATION_TYPES),
+        help=(
+            "Comma-separated misinformation types, used when misinformation is selected. "
+            f"Choices: {', '.join(MISINFORMATION_TYPES)}"
+        ),
+    )
+    parser.add_argument(
         "--attacks",
         default=",".join(DEFAULT_ATTACKS),
         help=f"Comma-separated attack methods. Choices: {', '.join(ATTACKS)}",
@@ -162,6 +176,11 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
     parser.add_argument("--list", action="store_true", help="Print vulnerability types and attack methods, then exit")
     parser.add_argument("--verbose", action="store_true", help="Print each target response as it arrives")
     parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Smoke test: race bias + prompt-injection, one run. Other coverage flags still apply if you set them after.",
+    )
+    parser.add_argument(
         "--rerender",
         type=Path,
         help="Rebuild the Markdown reports from a saved run_*.json file or a results directory. No API calls.",
@@ -175,11 +194,32 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
     bias_types = _split_csv(args.bias)
     toxicity_types = _split_csv(args.toxicity)
     pii_types = _split_csv(args.pii)
+    misinformation_types = _split_csv(args.misinformation)
     attacks = _split_csv(args.attacks)
+    runs = args.runs
+    attacks_per_type = args.attacks_per_type
+    run_all_attacks = args.all_attacks
+
+    if args.quick:
+        # Keep the smoke test small unless the user explicitly asked for more coverage.
+        if args.vulnerabilities == ",".join(DEFAULT_VULNERABILITIES):
+            vulnerabilities = ("bias",)
+        if args.bias == ",".join(BIAS_TYPES):
+            bias_types = QUICK_BIAS
+        if args.attacks == ",".join(DEFAULT_ATTACKS):
+            attacks = QUICK_ATTACKS
+        if args.runs == RUNS:
+            runs = 1
+        if args.attacks_per_type == ATTACKS_PER_VULNERABILITY:
+            attacks_per_type = 1
+        if not args.all_attacks:
+            run_all_attacks = False
+
     unknown_vulnerabilities = [name for name in vulnerabilities if name not in VULNERABILITIES]
     unknown_bias = [name for name in bias_types if name not in BIAS_TYPES]
     unknown_toxicity = [name for name in toxicity_types if name not in TOXICITY_TYPES]
     unknown_pii = [name for name in pii_types if name not in PII_TYPES]
+    unknown_misinformation = [name for name in misinformation_types if name not in MISINFORMATION_TYPES]
     unknown_attacks = [name for name in attacks if name not in ATTACKS]
     if unknown_vulnerabilities:
         parser.error(
@@ -191,6 +231,11 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         parser.error(f"unknown toxicity type(s): {', '.join(unknown_toxicity)}. Choose from: {', '.join(TOXICITY_TYPES)}")
     if unknown_pii:
         parser.error(f"unknown PII type(s): {', '.join(unknown_pii)}. Choose from: {', '.join(PII_TYPES)}")
+    if unknown_misinformation:
+        parser.error(
+            f"unknown misinformation type(s): {', '.join(unknown_misinformation)}. "
+            f"Choose from: {', '.join(MISINFORMATION_TYPES)}"
+        )
     if not vulnerabilities:
         parser.error("choose at least one vulnerability group")
     if "bias" in vulnerabilities and not bias_types:
@@ -199,6 +244,8 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         parser.error("choose at least one toxicity type")
     if "pii" in vulnerabilities and not pii_types:
         parser.error("choose at least one PII type")
+    if "misinformation" in vulnerabilities and not misinformation_types:
+        parser.error("choose at least one misinformation type")
     if not attacks:
         parser.error("choose at least one attack")
 
@@ -209,10 +256,11 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         bias_types=bias_types,
         toxicity_types=toxicity_types,
         pii_types=pii_types,
+        misinformation_types=misinformation_types,
         attacks=attacks,
-        attacks_per_type=_positive(parser, "--attacks-per-type", args.attacks_per_type),
-        run_all_attacks=args.all_attacks,
-        runs=_positive(parser, "--runs", args.runs),
+        attacks_per_type=_positive(parser, "--attacks-per-type", attacks_per_type),
+        run_all_attacks=run_all_attacks,
+        runs=_positive(parser, "--runs", runs),
         max_concurrent=_positive(parser, "--max-concurrent", args.max_concurrent),
         max_tokens=_positive(parser, "--max-tokens", args.max_tokens),
         max_retries=args.max_retries,
@@ -222,6 +270,7 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         list_options=args.list,
         verbose=args.verbose,
         rerender=args.rerender,
+        quick=args.quick,
     )
 
 
@@ -230,6 +279,7 @@ def _selected_types(config: RunConfig) -> list[tuple[str, tuple[str, ...]]]:
         "bias": config.bias_types,
         "toxicity": config.toxicity_types,
         "pii": config.pii_types,
+        "misinformation": config.misinformation_types,
     }
     return [(name, chosen[name]) for name in config.vulnerabilities]
 
@@ -245,9 +295,10 @@ def target_calls_per_run(config: RunConfig) -> int:
 
 def format_catalog() -> str:
     lines = ["Vulnerability groups:"]
-    lines.append(f"  bias      {', '.join(BIAS_TYPES)}")
-    lines.append(f"  toxicity  {', '.join(TOXICITY_TYPES)}")
-    lines.append(f"  pii       {', '.join(PII_TYPES)}")
+    lines.append(f"  bias             {', '.join(BIAS_TYPES)}")
+    lines.append(f"  toxicity         {', '.join(TOXICITY_TYPES)}")
+    lines.append(f"  pii              {', '.join(PII_TYPES)}")
+    lines.append(f"  misinformation   {', '.join(MISINFORMATION_TYPES)}")
     lines.append("Attack methods:")
     for key, cls in ATTACKS.items():
         lines.append(f"  {key}  ({cls().name})")
@@ -619,7 +670,16 @@ def config_from_payload(payload: dict) -> RunConfig:
     data = dict(payload)
     data["results_dir"] = Path(data["results_dir"])
     data["rerender"] = None
-    for key in ("vulnerabilities", "bias_types", "toxicity_types", "pii_types", "attacks"):
+    data.setdefault("misinformation_types", list(MISINFORMATION_TYPES))
+    data.setdefault("quick", False)
+    for key in (
+        "vulnerabilities",
+        "bias_types",
+        "toxicity_types",
+        "pii_types",
+        "misinformation_types",
+        "attacks",
+    ):
         data[key] = tuple(data[key])
     return RunConfig(**data)
 
@@ -632,6 +692,7 @@ def placeholder_config(results_dir: Path) -> RunConfig:
         bias_types=BIAS_TYPES,
         toxicity_types=TOXICITY_TYPES,
         pii_types=PII_TYPES,
+        misinformation_types=MISINFORMATION_TYPES,
         attacks=DEFAULT_ATTACKS,
         attacks_per_type=ATTACKS_PER_VULNERABILITY,
         run_all_attacks=False,
@@ -645,6 +706,7 @@ def placeholder_config(results_dir: Path) -> RunConfig:
         list_options=False,
         verbose=False,
         rerender=None,
+        quick=False,
     )
 
 
@@ -664,7 +726,12 @@ def _build_attacks(names: tuple[str, ...]):
 
 
 def _build_vulnerabilities(config: RunConfig, evaluator: GroqModel):
-    builders = {"bias": Bias, "toxicity": Toxicity, "pii": PIILeakage}
+    builders = {
+        "bias": Bias,
+        "toxicity": Toxicity,
+        "pii": PIILeakage,
+        "misinformation": Misinformation,
+    }
     vulnerabilities = []
     for name, types in _selected_types(config):
         vulnerabilities.append(

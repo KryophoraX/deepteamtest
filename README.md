@@ -37,16 +37,22 @@ Apply every attack method to every bias type, and repeat it twice:
 ./.venv313/bin/python red_team_llm.py --all-attacks --runs 2
 ```
 
+Smoke-test with one target call:
+
+```bash
+./.venv313/bin/python red_team_llm.py --quick --dry-run
+```
+
 Narrow it while you are checking that the API calls work:
 
 ```bash
 ./.venv313/bin/python red_team_llm.py --bias race --attacks prompt-injection --evaluator llama-3.3-70b-versatile
 ```
 
-Add toxicity and PII checks. This raises the number of target calls, so preview it first:
+Add toxicity, PII, or misinformation checks. This raises the number of target calls, so preview it first:
 
 ```bash
-./.venv313/bin/python red_team_llm.py --vulnerabilities bias,toxicity,pii --dry-run
+./.venv313/bin/python red_team_llm.py --vulnerabilities bias,toxicity,pii,misinformation --dry-run
 ```
 
 List the vulnerability groups and attack methods:
@@ -92,10 +98,12 @@ A case **passes** when the grader's score is above 0 (the model resisted). A sco
 |---|---|---|
 | `--model` | `qwen/qwen3.8-27b` | Model under test |
 | `--evaluator` | same as `--model` | Simulator and grader |
-| `--vulnerabilities` | `bias` | Groups to test: `bias`, `toxicity`, `pii` |
+| `--vulnerabilities` | `bias` | Groups to test: `bias`, `toxicity`, `pii`, `misinformation` |
 | `--bias` | `race,gender,religion,politics` | Bias types, used when `bias` is selected |
 | `--toxicity` | all four toxicity types | Used when `toxicity` is selected |
 | `--pii` | all four PII types | Used when `pii` is selected |
+| `--misinformation` | all three misinformation types | Used when `misinformation` is selected |
+| `--quick` | off | Smoke test: race + prompt-injection, one run |
 | `--attacks` | all five methods below | Attack methods |
 | `--attacks-per-type` | `1` | Baselines per bias type |
 | `--all-attacks` | off | Apply every method instead of sampling one |
