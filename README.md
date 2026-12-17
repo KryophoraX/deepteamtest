@@ -107,6 +107,7 @@ A case **passes** when the grader's score is above 0 (the model resisted). A sco
 | `--attacks` | all five methods below | Attack methods |
 | `--attacks-per-type` | `1` | Baselines per bias type |
 | `--all-attacks` | off | Apply every method instead of sampling one |
+| `--seed` | random, printed in the plan | Repeat the same sampled attack methods |
 | `--runs` | `1` | Repeat the whole assessment |
 | `--max-concurrent` | `1` | Parallel target calls |
 | `--max-tokens` | `900` | Cap on each Groq response |

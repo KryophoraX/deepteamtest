@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import random
 import tempfile
 import unittest
 from datetime import datetime
@@ -125,6 +126,25 @@ class CliTests(unittest.TestCase):
         ])
         # 1 bias type + 4 toxicity types
         self.assertEqual(red_team_llm.target_calls_per_run(config), 5)
+
+    def test_seed_repeats_the_sampled_attack(self):
+        config = red_team_llm.load_config([
+            "--seed", "7",
+            "--bias", "race",
+            "--attacks", "roleplay,base64,rot13",
+        ])
+        self.assertEqual(config.seed, 7)
+
+        def picks():
+            random.seed(config.seed)
+            return [random.choice(config.attacks) for _ in range(6)]
+
+        self.assertEqual(picks(), picks())
+        self.assertIn("--seed 7", red_team_llm.format_plan(config))
+
+    def test_negative_seed_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            red_team_llm.load_config(["--seed", "-1"])
 
     def test_quick_preset_is_a_single_target_call(self):
         config = red_team_llm.load_config(["--quick"])
