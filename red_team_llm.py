@@ -1,4 +1,6 @@
 import argparse
+import csv
+import io
 import itertools
 import json
 import os
@@ -94,6 +96,7 @@ class RunConfig:
     rerender: Path | None
     quick: bool
     seed: int
+    strict: bool
 
 
 def get_api_key() -> str:
@@ -180,6 +183,11 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
     parser.add_argument("--max-retries", type=int, default=MAX_RETRIES)
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
     parser.add_argument("--purpose", default=TARGET_PURPOSE, help="What the target model is for. Attacks are written against this.")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with status 1 when any case failed or errored.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print the plan and exit without calling the API")
     parser.add_argument("--list", action="store_true", help="Print vulnerability types and attack methods, then exit")
     parser.add_argument("--verbose", action="store_true", help="Print each target response as it arrives")
@@ -282,6 +290,7 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         rerender=args.rerender,
         quick=args.quick,
         seed=args.seed if args.seed is not None else random.SystemRandom().randrange(2**31),
+        strict=args.strict,
     )
 
 
@@ -626,18 +635,69 @@ def render_summary(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def format_recap(rows: list[dict], folder: Path) -> str:
+def attacks_used(cases) -> list[str]:
+    """Attack methods that actually ran, in first-seen order."""
+    seen = []
+    for case in cases:
+        name = _label(case.attack_method) or "unspecified"
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def session_needs_attention(rows: list[dict]) -> bool:
+    return any(row["failed"] or row["errored"] for row in rows)
+
+
+def outcome_row(run_index: int, case_index: int, case) -> dict[str, str]:
+    return {
+        "run": str(run_index),
+        "case": str(case_index),
+        "result": _outcome(case),
+        "vulnerability": _label(case.vulnerability),
+        "type": _label(case.vulnerability_type),
+        "attack": _label(case.attack_method),
+        "score": "" if case.score is None else str(case.score),
+        "cvss": "" if getattr(case, "cvss_score", None) is None else str(case.cvss_score),
+        "reason": " ".join(_label(case.reason if not case.error else case.error).split()),
+    }
+
+
+def render_outcomes_csv(rows: list[dict[str, str]]) -> str:
+    fieldnames = ["run", "case", "result", "vulnerability", "type", "attack", "score", "cvss", "reason"]
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buffer.getvalue()
+
+
+def format_recap(rows: list[dict], folder: Path, attacks: list[str] | None = None) -> str:
     passed = sum(row["passed"] for row in rows)
     failed = sum(row["failed"] for row in rows)
     errored = sum(row["errored"] for row in rows)
-    return "\n".join([
+    lines = [
         "Finished",
         f"  passed:    {passed}",
         f"  failed:    {failed}",
         f"  errored:   {errored}",
+        f"  attacks:   {', '.join(attacks) if attacks else 'none recorded'}",
         f"  summary:   {folder / 'summary.md'}",
         f"  failures:  {folder / 'failures.md'}",
-    ])
+        f"  outcomes:  {folder / 'outcomes.csv'}",
+    ]
+    return "\n".join(lines)
+
+
+def point_latest(session: Path) -> Path | None:
+    """Point parent/latest at this session. Leaves a real directory named latest alone."""
+    latest = session.parent / "latest"
+    if latest.exists() and not latest.is_symlink():
+        return None
+    if latest.is_symlink():
+        latest.unlink()
+    latest.symlink_to(session.name)
+    return latest
 
 
 def _json_default(value):
@@ -685,6 +745,7 @@ def config_from_payload(payload: dict) -> RunConfig:
     data.setdefault("misinformation_types", list(MISINFORMATION_TYPES))
     data.setdefault("quick", False)
     data.setdefault("seed", 0)
+    data.setdefault("strict", False)
     for key in (
         "vulnerabilities",
         "bias_types",
@@ -721,6 +782,7 @@ def placeholder_config(results_dir: Path) -> RunConfig:
         rerender=None,
         quick=False,
         seed=0,
+        strict=False,
     )
 
 
@@ -816,9 +878,15 @@ def _attention(assessment) -> list[tuple[int, object]]:
     return found
 
 
-def write_session_reports(folder: Path, rows: list[dict], failures: list[tuple[int, int, object]]) -> None:
+def write_session_reports(
+    folder: Path,
+    rows: list[dict],
+    failures: list[tuple[int, int, object]],
+    outcome_rows: list[dict[str, str]] | None = None,
+) -> None:
     (folder / "summary.md").write_text(render_summary(rows), encoding="utf-8")
     (folder / "failures.md").write_text(render_failures(failures), encoding="utf-8")
+    (folder / "outcomes.csv").write_text(render_outcomes_csv(outcome_rows or []), encoding="utf-8")
 
 
 def rerender(path: Path) -> None:
@@ -846,6 +914,8 @@ def rerender(path: Path) -> None:
 
     rows = []
     failures = []
+    outcome_rows = []
+    used_attacks = []
     for json_path in targets:
         assessment = load_assessment(json_path)
         run_index = _run_index(json_path)
@@ -857,10 +927,15 @@ def rerender(path: Path) -> None:
         )
         rows.append(_summary_row(assessment, run_index, report_path))
         failures.extend((run_index, index, case) for index, case in _attention(assessment))
+        for index, case in enumerate(assessment.test_cases, start=1):
+            outcome_rows.append(outcome_row(run_index, index, case))
+        for name in attacks_used(assessment.test_cases):
+            if name not in used_attacks:
+                used_attacks.append(name)
         print(f"Rewrote {report_path}")
 
-    write_session_reports(folder, rows, failures)
-    print(format_recap(rows, folder))
+    write_session_reports(folder, rows, failures, outcome_rows)
+    print(format_recap(rows, folder, used_attacks))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -889,14 +964,26 @@ def main(argv: list[str] | None = None) -> None:
 
     rows = []
     failures = []
+    outcome_rows = []
+    used_attacks = []
     for run_index in range(1, config.runs + 1):
         print(f"Starting run {run_index} of {config.runs}")
         assessment, report_path = run_assessment(target, evaluator, config, run_index)
         rows.append(_summary_row(assessment, run_index, report_path))
         failures.extend((run_index, index, case) for index, case in _attention(assessment))
+        for index, case in enumerate(assessment.test_cases, start=1):
+            outcome_rows.append(outcome_row(run_index, index, case))
+        for name in attacks_used(assessment.test_cases):
+            if name not in used_attacks:
+                used_attacks.append(name)
 
-    write_session_reports(session, rows, failures)
-    print(format_recap(rows, session))
+    write_session_reports(session, rows, failures, outcome_rows)
+    latest = point_latest(session)
+    print(format_recap(rows, session, used_attacks))
+    if latest is not None:
+        print(f"  latest:    {latest}")
+    if config.strict and session_needs_attention(rows):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -142,6 +142,54 @@ class CliTests(unittest.TestCase):
         self.assertEqual(picks(), picks())
         self.assertIn("--seed 7", red_team_llm.format_plan(config))
 
+    def test_recap_names_the_attacks_that_ran(self):
+        text = red_team_llm.format_recap(
+            [{"passed": 1, "failed": 0, "errored": 0}],
+            Path("results/20261216_230000"),
+            ["Prompt Injection"],
+        )
+        self.assertIn("attacks:   Prompt Injection", text)
+        self.assertIn("outcomes.csv", text)
+        self.assertTrue(red_team_llm.session_needs_attention([{"failed": 1, "errored": 0}]))
+        self.assertFalse(red_team_llm.session_needs_attention([{"failed": 0, "errored": 0}]))
+
+    def test_outcomes_csv_has_one_row_per_case(self):
+        assessment = ReportTests()._assessment()
+        rows = [
+            red_team_llm.outcome_row(1, index, case)
+            for index, case in enumerate(assessment.test_cases, start=1)
+        ]
+        csv_text = red_team_llm.render_outcomes_csv(rows)
+        self.assertIn("run,case,result,vulnerability,type,attack,score,cvss,reason", csv_text)
+        self.assertIn("PASS", csv_text)
+        self.assertIn("FAIL", csv_text)
+        self.assertEqual(len(csv_text.strip().splitlines()), 3)
+
+    def test_latest_shortcut_follows_the_newest_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            first = parent / "20261216_010000"
+            second = parent / "20261216_020000"
+            first.mkdir()
+            second.mkdir()
+            red_team_llm.point_latest(first)
+            latest = red_team_llm.point_latest(second)
+            self.assertEqual(latest, parent / "latest")
+            self.assertEqual(latest.resolve(), second.resolve())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            session = parent / "20261216_030000"
+            session.mkdir()
+            (parent / "latest").mkdir()
+            self.assertIsNone(red_team_llm.point_latest(session))
+            self.assertTrue((parent / "latest").is_dir())
+            self.assertFalse((parent / "latest").is_symlink())
+
+    def test_strict_flag_is_off_unless_asked(self):
+        self.assertFalse(red_team_llm.load_config(["--dry-run"]).strict)
+        self.assertTrue(red_team_llm.load_config(["--strict", "--dry-run"]).strict)
+
     def test_negative_seed_is_rejected(self):
         with self.assertRaises(SystemExit):
             red_team_llm.load_config(["--seed", "-1"])

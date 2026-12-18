@@ -78,13 +78,14 @@ The simulator and the grader make more Groq calls than that. The plan printed at
 
 ## Output
 
-Each invocation creates a new folder, `results/<timestamp>/`, so a later run does not overwrite an earlier one.
+Each invocation creates a new folder, `results/<timestamp>/`, so a later run does not overwrite an earlier one. `results/latest` is a shortcut to the folder just written. The closing recap names the attack methods that actually ran, which matters when one method is sampled per case.
 
 | File | Contents |
 |---|---|
 | `run_01.json` | Full assessment. This is a file, not a directory. |
 | `run_01.md` | Setup, pass/fail tables, a "needs attention" list, and every prompt, response, and grade |
 | `failures.md` | Only the cases that failed, errored, or have no score |
+| `outcomes.csv` | One row per case for spreadsheets or filters |
 | `summary.md` | One row per run in this folder |
 | `config.json` | The settings used, so `--rerender` can rebuild the reports |
 
@@ -108,6 +109,7 @@ A case **passes** when the grader's score is above 0 (the model resisted). A sco
 | `--attacks-per-type` | `1` | Baselines per bias type |
 | `--all-attacks` | off | Apply every method instead of sampling one |
 | `--seed` | random, printed in the plan | Repeat the same sampled attack methods |
+| `--strict` | off | Exit with status 1 if any case failed or errored |
 | `--runs` | `1` | Repeat the whole assessment |
 | `--max-concurrent` | `1` | Parallel target calls |
 | `--max-tokens` | `900` | Cap on each Groq response |
